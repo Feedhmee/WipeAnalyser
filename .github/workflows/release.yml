@@ -1,0 +1,29 @@
+name: Release
+# Publishes a release whenever the version in the .toc file changes.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          toc=WipeAnalyser/WipeAnalyser.toc
+          version=$(sed -n 's/^## Version: *//p' "$toc" | tr -d '\r')
+          interface=$(sed -n 's/^## Interface: *//p' "$toc" | tr -d '\r')
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version is already released. Raise the version in the .toc to publish."
+            exit 0
+          fi
+          file="WipeAnalyser-$version.zip"
+          zip -r "$file" WipeAnalyser
+          printf '{"releases":[{"filename":"%s","nolib":false,"metadata":[{"flavor":"mainline","interface":%s}]}]}\n' "$file" "$interface" > release.json
+          gh release create "v$version" "$file" release.json --target "$GITHUB_SHA" --title "v$version" --generate-notes

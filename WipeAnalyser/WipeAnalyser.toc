@@ -1,0 +1,10 @@
+## Interface: 120107
+## Title: Wipe Analyser
+## Notes: Shows who died, what killed them and which mechanics went wrong, for every raid pull in your logs.
+## Author: Feedhmee
+## Version: 0.1.0
+## IconTexture: Interface\Icons\INV_Misc_Bone_HumanSkull_01
+## OptionalDeps: WipeAnalyser_Data
+## AddonCompartmentFunc: WipeAnalyser_Toggle
+
+Core.lua

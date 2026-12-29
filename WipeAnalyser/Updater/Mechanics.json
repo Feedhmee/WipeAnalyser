@@ -1,0 +1,13 @@
+{
+  "_about": "Which hits count as a mistake. avoid = the player hit made a mistake. maybe = shown, but not counted. team = the raid failed it, nobody is named. kick = an enemy cast that should have been interrupted. notank = as avoid, but tanks are left out. Names must match the English log.",
+  "3470": { "avoid": ["Anguished Echoes", "Corpse Blight", "Latent Cultist", "Swirling Spirit"] },
+  "3445": { "avoid": ["Living Venom", "Blood Venom"], "maybe": ["Protovenom Eruption", "Helical Toxins"] },
+  "3455": { "avoid": ["Plague Wave", "Stygian Burst", "Umbral Ejection"], "team": ["Malignant Burst"] },
+  "3497": { "avoid": ["Shell Spin", "Blast Wave", "Fire Patch", "Frost Patch"], "maybe": ["Mighty Thud"], "team": ["Relic Rupture", "Empowered Ascension"], "kick": ["Icebound Flames"] },
+  "3420": { "avoid": ["Tempest", "Caustic Residue"], "notank": ["Ravage"], "maybe": ["Virulence"], "team": ["Unbound Ferocity"] },
+  "3421": { "avoid": ["Stir the Depths", "Vile Flood", "Sanguine Storm", "Congealed Gore"], "maybe": ["Corrosive Spit", "Submerge"] },
+  "3429": { "avoid": ["Noxious Ground", "Axegrinder"], "notank": ["Sever", "Soul Sever"], "maybe": ["Widow's Kiss", "Gloombomb", "Malevolent Resonance"], "kick": ["Wail of Terror", "Eternal Nightfall"] },
+  "3492": { "avoid": ["Caustic Waves", "Falling Debris"], "maybe": ["Volatile Purge", "Noxious Shell", "Circling Prey", "Fester Burst"], "team": ["Calcified Corpse"], "kick": ["Anguished Cry", "Vicious Echoes"] },
+  "3379": { "avoid": ["Swirling Whirlpools", "Lingering Frost"], "team": ["Shatter"] },
+  "3513": { "avoid": ["Twisted Appendages", "Suffocating Darkness"], "notank": ["Nullshards"], "maybe": ["Explosive Restabilization"] }
+}

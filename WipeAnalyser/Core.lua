@@ -1,0 +1,553 @@
+-- Wipe Analyser: shows who died, what killed them and who failed a mechanic, from logs saved by the updater.
+-- It reads no live combat data, so Midnight's combat addon limits don't apply.
+local DIFF = { [1] = "LFR", [3] = "Normal", [4] = "Heroic", [5] = "Mythic" }
+local TABS = { { "wrong", "What went wrong" }, { "deaths", "Deaths" }, { "mistakes", "Mistakes" }, { "players", "Players" }, { "pulls", "Pulls" } }
+local ROW, WIDTH = 20, 700
+local RED, YELLOW, GREEN, GREY = "ff5050", "ffd100", "40ff40", "9d9d9d"
+local LIST = { 0, 52, 190 }              -- time, player, text
+local TABLE = { 0, 190, 290, 390, 500 }  -- name and four numbers
+local state = { boss = 1, night = 1, pull = 1, tab = "wrong" }
+local frame, rows, Refresh = nil, {}, nil
+local bosses
+
+local function Short(n)
+    if n >= 1e6 then return string.format("%.2fm", n / 1e6) end
+    if n >= 1000 then return string.format("%.0fk", n / 1000) end
+    return string.format("%.0f", n)
+end
+local function Time(s) return string.format("%d:%02d", math.floor(s / 60), math.floor(s % 60)) end
+local function C(color, text) return "|cff" .. color .. text .. "|r" end
+local function Plural(n, word) return n .. " " .. word .. (n == 1 and "" or "s") end
+
+local function Who(f, i)
+    local p = f.who[i]
+    if not p then return "Raid" end
+    local c = RAID_CLASS_COLORS and RAID_CLASS_COLORS[p[2]:upper()]
+    return c and C(string.format("%02x%02x%02x", c.r * 255 + 0.5, c.g * 255 + 0.5, c.b * 255 + 0.5), p[1]) or p[1]
+end
+
+-- Bosses by difficulty, each with its nights. The data is sorted newest first.
+local function Bosses()
+    if bosses then return bosses end
+    bosses = {}
+    local byKey = {}
+    for _, f in ipairs(WipeAnalyserData and WipeAnalyserData.fights or {}) do
+        local key = f.id .. "-" .. f.diff
+        local b = byKey[key]
+        if not b then
+            b = { id = f.id, name = f.name, diff = f.diff, fights = {}, nights = { "All nights" }, seen = {} }
+            byKey[key] = b
+            bosses[#bosses + 1] = b
+        end
+        b.fights[#b.fights + 1] = f
+        if not b.seen[f.night] then b.seen[f.night] = true; b.nights[#b.nights + 1] = f.night end
+    end
+    for _, b in ipairs(bosses) do
+        for i, f in ipairs(b.fights) do f.no = #b.fights - i + 1 end
+    end
+    return bosses
+end
+local function Nights() local b = Bosses()[state.boss]; return b and b.nights or {} end
+-- Pulls of the chosen night. The first entry stands for all of them.
+local function Pulls()
+    local b, list = Bosses()[state.boss], { "all" }
+    if b then
+        local night = b.nights[state.night]
+        for _, f in ipairs(b.fights) do if state.night == 1 or f.night == night then list[#list + 1] = f end end
+    end
+    return list
+end
+local function Result(f)
+    if f.kill then return C(GREEN, "Kill") end
+    return C(RED, string.format("Wipe %.0f%%", f.pct))
+end
+
+-- Once this many players are dead the pull is lost, and people often die on purpose.
+local function EndOfTry(f)
+    local d = not f.kill and f.deaths[WipeAnalyserData.cutoff or 5]
+    return d and d.t or math.huge
+end
+
+local function DidKill(f, m)
+    for _, d in ipairs(f.deaths) do
+        if d.p == m.p and d.t >= m.t - 0.5 and d.t - m.t <= 6 then
+            for _, x in ipairs(d.x) do if x[1] == m.n then return true end end
+        end
+    end
+end
+
+-- Mistakes made while the pull could still be won.
+local function Mistakes(f)
+    local list, stop = {}, EndOfTry(f)
+    for _, m in ipairs(f.bad) do if m.t <= stop then list[#list + 1] = m end end
+    return list
+end
+local function IsOwn(m) return m.v == "avoid" and m.p > 0 end
+
+local function HowDied(d)
+    local by = d.by ~= "" and d.by or "unknown, maybe a fall"
+    local top = d.x[1]
+    if d.w <= 2 then return by, string.format("%s damage within %.1f s, almost no time to react", Short(d.d), d.w) end
+    local s = string.format("%s damage in %.0f s, healed for %s", Short(d.d), d.w, Short(d.h))
+    if top and top[1] ~= d.by then s = "Mostly " .. top[1] .. ". " .. s end
+    return by, s
+end
+local function Parts(d)
+    local t = {}
+    for _, x in ipairs(d.x) do t[#t + 1] = x[1] .. " " .. Short(x[2]) end
+    return table.concat(t, ", ")
+end
+
+-- Counts per key, returned as a list with the highest first.
+local function Counter()
+    local n, list = {}, {}
+    return function(key, by)
+        if not n[key] then n[key] = { key = key, n = 0 }; list[#list + 1] = n[key] end
+        n[key].n = n[key].n + (by or 1)
+        return n[key]
+    end, function()
+        table.sort(list, function(a, b) if a.n ~= b.n then return a.n > b.n end return a.key < b.key end)
+        return list
+    end
+end
+
+local MISS = { team = "the raid failed this", kick = "cast went off, nobody interrupted it" }
+
+local function PullWrong(Line, f)
+    local stop = EndOfTry(f)
+    Line(LIST, C(YELLOW, "First deaths"))
+    if #f.deaths == 0 then Line(LIST, "", "", C(GREEN, "Nobody died")) end
+    for i = 1, math.min(3, #f.deaths) do
+        local d = f.deaths[i]
+        local by, how = HowDied(d)
+        Line(LIST, Time(d.t), Who(f, d.p), C(RED, by))
+        Line(LIST, "", "", C(GREY, how))
+    end
+    -- Deadly mistakes first, then those a player repeated most.
+    local list, byKey = {}, {}
+    for _, m in ipairs(Mistakes(f)) do
+        if m.v ~= "maybe" then
+            local key = m.p .. m.n
+            local g = byKey[key]
+            if not g then g = { m = m, n = 0, times = {} }; byKey[key] = g; list[#list + 1] = g end
+            g.n = g.n + 1
+            g.times[g.n] = Time(m.t)
+            g.dead = g.dead or (m.p > 0 and DidKill(f, m))
+        end
+    end
+    table.sort(list, function(a, b)
+        local x, y = a.dead and 1 or 0, b.dead and 1 or 0
+        if x ~= y then return x > y end
+        if a.n ~= b.n then return a.n > b.n end
+        return a.m.t < b.m.t
+    end)
+    Line(LIST)
+    Line(LIST, C(YELLOW, "Mechanics done wrong"))
+    if #list == 0 then Line(LIST, "", "", C(GREY, "None of the tracked mechanics")) end
+    for _, g in ipairs(list) do
+        local note = MISS[g.m.v] or (g.dead and C(RED, "part of their death")) or "survived"
+        Line(LIST, g.n > 1 and g.n .. "x" or g.times[1], Who(f, g.m.p), g.m.n .. ", " .. note
+            .. (g.n > 1 and C(GREY, "  at " .. table.concat(g.times, ", ")) or ""))
+    end
+    if stop < math.huge then
+        Line(LIST)
+        Line(LIST, C(GREY, string.format("After %s the pull was lost (%d dead), so later mistakes aren't counted.", Time(stop), WipeAnalyserData.cutoff or 5)))
+    end
+end
+
+local function NightWrong(Line, fights)
+    local kills, wipes, best = 0, 0, nil
+    local addKill, killers = Counter()
+    local addFirst, first = Counter()
+    local addBad, bad = Counter()
+    local addTeam, team = Counter()
+    for _, f in ipairs(fights) do
+        if f.kill then kills = kills + 1 else
+            wipes = wipes + 1
+            if not best or f.pct < best.pct then best = f end
+            for i = 1, math.min(3, #f.deaths) do
+                local d = f.deaths[i]
+                addKill(d.by ~= "" and d.by or "Unknown, maybe a fall")
+                if i == 1 then addFirst(Who(f, d.p)) end
+            end
+        end
+        for _, m in ipairs(Mistakes(f)) do
+            if IsOwn(m) then addBad(m.n .. "\n" .. Who(f, m.p)) elseif MISS[m.v] then addTeam(m.n .. "\n" .. MISS[m.v]) end
+        end
+    end
+    local function Section(title, list, max, text)
+        Line(LIST, C(YELLOW, title))
+        if #list == 0 then Line(LIST, "", C(GREY, "Nothing")) end
+        for i = 1, math.min(max, #list) do Line(LIST, list[i].n .. "x", text(list[i].key)) end
+        Line(LIST)
+    end
+    local function Same(key) return key end
+    local function Pair(key) local a, b = key:match("^(.-)\n(.*)$"); return b, a end
+    local function Raid(key) local a, b = key:match("^(.-)\n(.*)$"); return a .. C(GREY, "  " .. b) end
+    Line(LIST, Plural(#fights, "pull") .. ", " .. Plural(kills, "kill") .. ", " .. Plural(wipes, "wipe")
+        .. (best and string.format(". Best wipe: %.0f%% on pull %d", best.pct, best.no) or ""))
+    Line(LIST)
+    if wipes > 0 then
+        Section("What starts the wipes (first 3 deaths of each)", killers(), 5, Same)
+        Section("Who dies first", first(), 5, Same)
+    end
+    Section("Most repeated mistakes", bad(), 8, Pair)
+    if #team() > 0 then Section("Failed as a raid", team(), 5, Raid) end
+end
+
+local function DeathsPage(Line, fights, single)
+    if single then
+        local f = fights[1]
+        if #f.deaths == 0 then Line(LIST, C(GREEN, "Nobody died")) end
+        local stop = EndOfTry(f)
+        for i, d in ipairs(f.deaths) do
+            if d.t > stop and f.deaths[i - 1].t <= stop then Line(LIST, C(GREY, "The pull was already lost here")) end
+            local by, how = HowDied(d)
+            Line(LIST, Time(d.t), Who(f, d.p), C(d.t <= stop and RED or GREY, by))
+            Line(LIST, "", "", C(GREY, how))
+            if #d.x > 1 then Line(LIST, "", "", C(GREY, Parts(d))) end
+        end
+        return
+    end
+    local add, list = Counter()
+    local who = {}
+    for _, f in ipairs(fights) do
+        local stop = EndOfTry(f)
+        for _, d in ipairs(f.deaths) do
+            if d.t <= stop then
+                local by = d.by ~= "" and d.by or "Unknown, maybe a fall"
+                add(by)
+                who[by] = who[by] or { Counter() }
+                who[by][1](Who(f, d.p))
+            end
+        end
+    end
+    Line(LIST, C(YELLOW, "Deaths"), "", C(YELLOW, "Killed by, and who died to it most"))
+    for _, k in ipairs(list()) do
+        Line(LIST, k.n .. "x", "", k.key)
+        local t, names = {}, who[k.key][2]()
+        for i = 1, math.min(5, #names) do t[i] = names[i].key .. " " .. names[i].n end
+        Line(LIST, "", "", table.concat(t, C(GREY, ", ")) .. (#names > 5 and C(GREY, " and " .. #names - 5 .. " more") or ""))
+    end
+end
+
+local function MistakesPage(Line, fights, single)
+    if single then
+        local f = fights[1]
+        for _, m in ipairs(Mistakes(f)) do
+            local note = MISS[m.v] or (m.v == "maybe" and C(YELLOW, "maybe a mistake")) or (DidKill(f, m) and C(RED, "part of their death")) or "survived"
+            Line(LIST, Time(m.t), Who(f, m.p), m.n .. ", " .. note .. (m.a > 0 and m.p > 0 and C(GREY, "  " .. Short(m.a) .. " damage" .. (m.k > 1 and " in " .. m.k .. " hits" or "")) or ""))
+        end
+    else
+        local add, list = Counter()
+        local kind, who = {}, {}
+        for _, f in ipairs(fights) do
+            for _, m in ipairs(Mistakes(f)) do
+                add(m.n)
+                kind[m.n] = m.v
+                who[m.n] = who[m.n] or { Counter() }
+                if m.p > 0 then who[m.n][1](Who(f, m.p)) end
+            end
+        end
+        for _, k in ipairs(list()) do
+            local v = kind[k.key]
+            Line(LIST, k.n .. "x", "", k.key .. (MISS[v] and C(GREY, "  " .. MISS[v]) or v == "maybe" and C(YELLOW, "  maybe a mistake") or ""))
+            local t, names = {}, who[k.key][2]()
+            for i = 1, math.min(5, #names) do t[i] = names[i].key .. " " .. names[i].n end
+            if #t > 0 then Line(LIST, "", "", table.concat(t, C(GREY, ", ")) .. (#names > 5 and C(GREY, " and " .. #names - 5 .. " more") or "")) end
+        end
+    end
+    -- Says openly what is judged and what never showed up in the logs.
+    local on, off = {}, {}
+    for _, m in ipairs(WipeAnalyserData.seen[Bosses()[state.boss].id] or {}) do
+        local t = m[3] and on or off
+        t[#t + 1] = m[1]
+    end
+    Line(LIST)
+    Line(LIST, C(YELLOW, "Mechanics it checks on this boss"))
+    if #on + #off == 0 then Line(LIST, C(GREY, "None yet, so only deaths are shown")) end
+    for _, n in ipairs(on) do Line(LIST, n) end
+    for _, n in ipairs(off) do Line(LIST, C(GREY, n .. " (not in these logs)")) end
+end
+
+local function PlayersPage(Line, fights)
+    local all, list = {}, {}
+    for _, f in ipairs(fights) do
+        for i, p in ipairs(f.who) do
+            local x = all[p[1]]
+            if not x then x = { name = Who(f, i), sort = p[1], pulls = 0, deaths = 0, first = 0, bad = 0 }; all[p[1]] = x; list[#list + 1] = x end
+            x.pulls = x.pulls + 1
+        end
+        local stop = EndOfTry(f)
+        for i, d in ipairs(f.deaths) do
+            local x = all[f.who[d.p][1]]
+            if d.t <= stop then x.deaths = x.deaths + 1 end
+            if i == 1 then x.first = x.first + 1 end
+        end
+        for _, m in ipairs(Mistakes(f)) do if IsOwn(m) then local x = all[f.who[m.p][1]]; x.bad = x.bad + 1 end end
+    end
+    -- Per pull, so nobody looks worse just for being there every night.
+    table.sort(list, function(a, b)
+        local x, y = (a.bad + a.deaths) / a.pulls, (b.bad + b.deaths) / b.pulls
+        if x ~= y then return x > y end
+        return a.sort < b.sort
+    end)
+    Line(TABLE, C(YELLOW, "Player"), C(YELLOW, "Mistakes"), C(YELLOW, "Deaths"), C(YELLOW, "Died first"), C(YELLOW, "Pulls"))
+    for _, x in ipairs(list) do
+        local function N(n) return n == 0 and C(GREY, "0") or tostring(n) end
+        Line(TABLE, x.name, N(x.bad), N(x.deaths), N(x.first), tostring(x.pulls))
+    end
+end
+
+local function PullsPage(Line, pulls)
+    Line(TABLE, C(YELLOW, "Pull"), C(YELLOW, "Result"), C(YELLOW, "Length"), C(YELLOW, "Mistakes"), C(YELLOW, "First death"))
+    for i = 2, #pulls do
+        local f, n = pulls[i], 0
+        for _, m in ipairs(Mistakes(f)) do if m.v ~= "maybe" then n = n + 1 end end
+        local d = f.deaths[1]
+        Line(TABLE, string.format("%d  %s", f.no, C(GREY, f.night .. " " .. f.at)), Result(f), Time(f.dur), tostring(n),
+            d and Who(f, d.p) .. " " .. Time(d.t) or C(GREY, "none")).click = function() state.pull = i; state.tab = "wrong"; Refresh() end
+    end
+end
+
+local function BuildLines()
+    local lines, pulls = {}, Pulls()
+    local function Line(cols, ...)
+        local l = { cols = cols, ... }
+        lines[#lines + 1] = l
+        return l
+    end
+    if #pulls < 2 then
+        Line(LIST, WipeAnalyserData and "No pulls here." or "No logs yet. Click Get new logs below.")
+        return lines
+    end
+    local single = state.pull > 1
+    local fights = {}
+    if single then fights[1] = pulls[state.pull] else for i = 2, #pulls do fights[i - 1] = pulls[i] end end
+    if state.tab == "wrong" then
+        if single then PullWrong(Line, fights[1]) else NightWrong(Line, fights) end
+    elseif state.tab == "deaths" then DeathsPage(Line, fights, single)
+    elseif state.tab == "mistakes" then MistakesPage(Line, fights, single)
+    elseif state.tab == "players" then PlayersPage(Line, fights)
+    else PullsPage(Line, pulls) end
+    return lines
+end
+
+local function GetRow(i)
+    if rows[i] then return rows[i] end
+    local r = CreateFrame("Button", nil, frame.content)
+    r:SetSize(WIDTH, ROW)
+    r:SetPoint("TOPLEFT", 0, -(i - 1) * ROW)
+    r.stripe = r:CreateTexture(nil, "BACKGROUND")
+    r.stripe:SetAllPoints()
+    r.stripe:SetColorTexture(1, 1, 1, i % 2 == 0 and 0.04 or 0)
+    r.hover = r:CreateTexture(nil, "HIGHLIGHT")
+    r.hover:SetAllPoints()
+    r.hover:SetColorTexture(1, 1, 1, 0.12)
+    r.cells = {}
+    for c = 1, 5 do
+        local t = r:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        t:SetJustifyH("LEFT")
+        t:SetWordWrap(false)
+        r.cells[c] = t
+    end
+    rows[i] = r
+    return r
+end
+
+function Refresh()
+    local lines = BuildLines()
+    for i, l in ipairs(lines) do
+        local r = GetRow(i)
+        for c, cell in ipairs(r.cells) do
+            local text = l[c]
+            if text and text ~= "" then
+                -- A cell may use the space of empty cells to its right.
+                local stop = WIDTH
+                for n = c + 1, #l.cols do if l[n] and l[n] ~= "" then stop = l.cols[n] - 6 break end end
+                cell:ClearAllPoints()
+                cell:SetPoint("LEFT", l.cols[c] + 4, 0)
+                cell:SetWidth(stop - l.cols[c] - 4)
+                cell:SetText(text)
+                cell:Show()
+            else
+                cell:Hide()
+            end
+        end
+        r:SetScript("OnClick", l.click)
+        r:EnableMouse(l.click and true or false)
+        r:Show()
+    end
+    for i = #lines + 1, #rows do rows[i]:Hide() end
+    frame.content:SetHeight(math.max(1, #lines * ROW))
+    frame.scroll:SetVerticalScroll(0)
+    for key, b in pairs(frame.tabs) do b:SetSelected(key == state.tab) end
+    for _, menu in ipairs(frame.menus) do menu:GenerateMenu() end -- updates the shown choice
+    local f = state.pull > 1 and Pulls()[state.pull]
+    local t = ""
+    if f then
+        t = string.format("%s %s, pull %d: %s after %s%s", DIFF[f.diff] or "", f.name, f.no, Result(f), Time(f.dur), f.phase and " in " .. f.phase or "")
+    elseif WipeAnalyserData then
+        t = "Choose one pull at the top right to see what happened in it."
+    end
+    frame.summary:SetText(t .. (WipeAnalyserData and C(GREY, "   Updated " .. WipeAnalyserData.generated) or ""))
+end
+
+-- UI addons often restyle buttons as black on black, so these draw their own background.
+local function MakeButton(text, width, onClick)
+    local b = CreateFrame("Button", nil, frame)
+    b:SetSize(width, 24)
+    local edge = b:CreateTexture(nil, "BACKGROUND")
+    edge:SetAllPoints()
+    edge:SetColorTexture(0.62, 0.28, 0.24, 1)
+    b.fill = b:CreateTexture(nil, "BORDER")
+    b.fill:SetPoint("TOPLEFT", 1, -1)
+    b.fill:SetPoint("BOTTOMRIGHT", -1, 1)
+    b.label = b:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    b.label:SetPoint("CENTER")
+    b.label:SetText(text)
+    local hover = b:CreateTexture(nil, "HIGHLIGHT")
+    hover:SetAllPoints()
+    hover:SetColorTexture(1, 1, 1, 0.12)
+    function b:SetSelected(on)
+        if on then self.fill:SetColorTexture(0.52, 0.16, 0.14, 1) else self.fill:SetColorTexture(0.20, 0.12, 0.12, 1) end
+    end
+    b:SetSelected(false)
+    b:SetScript("OnClick", onClick)
+    return b
+end
+
+-- A labelled dropdown. items() returns the current list, label(item) its text.
+local function Dropdown(title, x, width, field, items, label, after)
+    local cap = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    cap:SetPoint("TOPLEFT", x + 2, -32)
+    cap:SetText(title)
+    local d = CreateFrame("DropdownButton", nil, frame, "WowStyle1DropdownTemplate")
+    d:SetWidth(width)
+    d:SetPoint("TOPLEFT", x, -46)
+    d:SetDefaultText("No data")
+    d:SetupMenu(function(_, root)
+        root:SetScrollMode(400)
+        for i, item in ipairs(items()) do
+            root:CreateRadio(label(item), function(n) return state[field] == n end, function(n)
+                state[field] = n
+                if after then after() end
+                Refresh()
+            end, i)
+        end
+    end)
+    frame.menus[#frame.menus + 1] = d
+end
+
+-- Addons can't start programs, so this hands over the updater's path to paste into Windows' Run box.
+local function BuildUpdatePanel()
+    local p = CreateFrame("Frame", nil, frame)
+    p:SetPoint("TOPLEFT", 12, -132)
+    p:SetPoint("BOTTOMRIGHT", -12, 46)
+    p:SetFrameLevel(frame:GetFrameLevel() + 50)
+    p:EnableMouse(true)
+    local bg = p:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints()
+    bg:SetColorTexture(0.06, 0.05, 0.08, 1)
+    p.text = p:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    p.text:SetPoint("TOPLEFT", 16, -20)
+    p.text:SetWidth(650)
+    p.text:SetJustifyH("LEFT")
+    p.text:SetSpacing(6)
+    local box = CreateFrame("EditBox", nil, p, "InputBoxTemplate")
+    box:SetSize(644, 24)
+    box:SetPoint("TOPLEFT", 22, -110)
+    box:SetAutoFocus(false)
+    box:SetScript("OnEscapePressed", function() p:Hide() end)
+    box:SetScript("OnTextChanged", function(self, user)
+        if user then self:SetText(p.path or ""); self:HighlightText() end -- keep the path intact
+    end)
+    p.box = box
+    p:SetScript("OnShow", function()
+        local data = WipeAnalyserData
+        p.path = data and data.updater and ('"' .. data.updater .. '"')
+        if p.path then
+            p.text:SetText("1. Press Ctrl+C to copy the line below.\n2. Press Windows+R, then Ctrl+V and Enter. The updater opens."
+                .. "\n3. When it says Ready or Done, click Load new logs here.")
+            box:Show()
+            box:SetText(p.path)
+            box:SetFocus()
+            box:HighlightText()
+        else
+            p.text:SetText("Run Update.bat once from this folder in your WoW installation:"
+                .. "\n_retail_\\Interface\\AddOns\\WipeAnalyser\\Updater\n\nAfter that, this page gives you a shortcut to copy.")
+            box:Hide()
+        end
+    end)
+    p:Hide()
+    return p
+end
+
+-- Opens on the newest night of a boss.
+local function NewestNight() state.night = #Nights() > 1 and 2 or 1; state.pull = 1 end
+
+local function Build()
+    frame = CreateFrame("Frame", "WipeAnalyserFrame", UIParent, "BasicFrameTemplateWithInset")
+    frame:SetSize(760, 580)
+    frame:SetPoint("CENTER")
+    frame:SetFrameStrata("HIGH")
+    frame:SetClampedToScreen(true)
+    frame:SetMovable(true)
+    frame:EnableMouse(true)
+    frame:RegisterForDrag("LeftButton")
+    frame:SetScript("OnDragStart", frame.StartMoving)
+    frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
+    tinsert(UISpecialFrames, "WipeAnalyserFrame") -- Escape closes it
+    local title = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    title:SetPoint("TOP", 0, -5)
+    title:SetText("Wipe Analyser")
+
+    -- Solid backdrop, because some UI addons make window templates see-through.
+    local bg = frame:CreateTexture(nil, "BACKGROUND", nil, 7)
+    bg:SetPoint("TOPLEFT", 2, -2)
+    bg:SetPoint("BOTTOMRIGHT", -2, 2)
+    bg:SetColorTexture(0.07, 0.05, 0.05, 0.97)
+
+    frame.menus = {}
+    Dropdown("Boss", 16, 260, "boss", Bosses, function(b) return b.name .. " (" .. (DIFF[b.diff] or "?") .. ")" end, NewestNight)
+    Dropdown("Night", 284, 150, "night", Nights, function(n) return n end, function() state.pull = 1 end)
+    Dropdown("Pull", 442, 300, "pull", Pulls, function(f)
+        if f == "all" then return "All pulls" end
+        return string.format("%d  %s  %s", f.no, Result(f), Time(f.dur)) .. (state.night == 1 and "  " .. f.night or "")
+    end)
+
+    frame.summary = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    frame.summary:SetPoint("TOPLEFT", 18, -80)
+    frame.summary:SetWidth(724)
+    frame.summary:SetJustifyH("LEFT")
+
+    frame.tabs = {}
+    local step = 732 / #TABS
+    for i, t in ipairs(TABS) do
+        local b = MakeButton(t[2], step - 6, function() state.tab = t[1]; frame.update:Hide(); Refresh() end)
+        b:SetPoint("TOPLEFT", 16 + (i - 1) * step, -102)
+        frame.tabs[t[1]] = b
+    end
+
+    frame.scroll = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+    frame.scroll:SetPoint("TOPLEFT", 16, -134)
+    frame.scroll:SetPoint("BOTTOMRIGHT", -34, 46)
+    frame.content = CreateFrame("Frame", nil, frame.scroll)
+    frame.content:SetSize(WIDTH, 1)
+    frame.scroll:SetScrollChild(frame.content)
+
+    frame.update = BuildUpdatePanel()
+    local get = MakeButton("Get new logs", 164, function() frame.update:SetShown(not frame.update:IsShown()) end)
+    get:SetPoint("BOTTOMLEFT", 16, 14)
+    MakeButton("Load new logs", 164, function() ReloadUI() end):SetPoint("LEFT", get, "RIGHT", 8, 0)
+    frame:Hide()
+end
+
+function WipeAnalyser_Toggle()
+    if not frame then Build(); NewestNight() end
+    if frame:IsShown() then frame:Hide() else frame:Show(); Refresh() end
+end
+
+SLASH_WIPEANALYSER1 = "/wipes"
+SLASH_WIPEANALYSER2 = "/wipeanalyser"
+SlashCmdList.WIPEANALYSER = WipeAnalyser_Toggle
