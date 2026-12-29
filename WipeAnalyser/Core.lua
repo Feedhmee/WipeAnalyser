@@ -6,9 +6,9 @@ local ROW, WIDTH = 20, 700
 local RED, YELLOW, GREEN, GREY = "ff5050", "ffd100", "40ff40", "9d9d9d"
 local LIST = { 0, 52, 190 }              -- time, player, text
 local TABLE = { 0, 190, 290, 390, 500 }  -- name and four numbers
-local state = { boss = 1, night = 1, pull = 1, tab = "wrong" }
+local state = { night = 1, boss = 1, pull = 1, tab = "wrong" }
 local frame, rows, Refresh = nil, {}, nil
-local bosses
+local nights
 
 local function Short(n)
     if n >= 1e6 then return string.format("%.2fm", n / 1e6) end
@@ -26,35 +26,64 @@ local function Who(f, i)
     return c and C(string.format("%02x%02x%02x", c.r * 255 + 0.5, c.g * 255 + 0.5, c.b * 255 + 0.5), p[1]) or p[1]
 end
 
--- Bosses by difficulty, each with its nights. The data is sorted newest first.
-local function Bosses()
-    if bosses then return bosses end
-    bosses = {}
-    local byKey = {}
-    for _, f in ipairs(WipeAnalyserData and WipeAnalyserData.fights or {}) do
-        local key = f.id .. "-" .. f.diff
-        local b = byKey[key]
-        if not b then
-            b = { id = f.id, name = f.name, diff = f.diff, fights = {}, nights = { "All nights" }, seen = {} }
-            byKey[key] = b
-            bosses[#bosses + 1] = b
-        end
-        b.fights[#b.fights + 1] = f
-        if not b.seen[f.night] then b.seen[f.night] = true; b.nights[#b.nights + 1] = f.night end
-    end
-    for _, b in ipairs(bosses) do
-        for i, f in ipairs(b.fights) do f.no = #b.fights - i + 1 end
-    end
-    return bosses
+local WEEKDAY = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" }
+local function Night(n)
+    local y, m, d = n:match("(%d+)-(%d+)-(%d+)")
+    return WEEKDAY[tonumber(date("%w", time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 }))) + 1] .. " " .. n
 end
-local function Nights() local b = Bosses()[state.boss]; return b and b.nights or {} end
--- Pulls of the chosen night. The first entry stands for all of them.
-local function Pulls()
-    local b, list = Bosses()[state.boss], { "all" }
-    if b then
-        local night = b.nights[state.night]
-        for _, f in ipairs(b.fights) do if state.night == 1 or f.night == night then list[#list + 1] = f end end
+local function BossName(f) return f.name .. " (" .. (DIFF[f.diff] or "?") .. ")" end
+
+-- The last raid nights, newest first, each with its pulls. The first entry holds all of them.
+local function Nights()
+    if nights then return nights end
+    nights = {}
+    if not WipeAnalyserData then return nights end
+    local all, byNight = { fights = {} }, {}
+    for _, f in ipairs(WipeAnalyserData.fights) do
+        local n = byNight[f.night]
+        if not n and #nights < (WipeAnalyserData.nights or 5) then
+            n = { night = f.night, fights = {} }
+            byNight[f.night] = n
+            nights[#nights + 1] = n
+        end
+        if n then
+            n.fights[#n.fights + 1] = f
+            all.fights[#all.fights + 1] = f
+        end
     end
+    -- Pulls count from 1 for each boss on each night.
+    for _, n in ipairs(nights) do
+        local count = {}
+        for i = #n.fights, 1, -1 do
+            local f = n.fights[i]
+            local key = BossName(f)
+            count[key] = (count[key] or 0) + 1
+            f.no = count[key]
+        end
+    end
+    all.label = string.format("All %d nights", #nights)
+    table.insert(nights, 1, all)
+    return nights
+end
+
+-- The bosses pulled in the chosen nights. The first entry stands for all of them.
+local function Bosses()
+    local n, list, byName = Nights()[state.night], { { name = "All bosses" } }, {}
+    for _, f in ipairs(n and n.fights or {}) do
+        local name = BossName(f)
+        if not byName[name] then
+            byName[name] = { name = name, id = f.id, fights = {} }
+            list[#list + 1] = byName[name]
+        end
+        table.insert(byName[name].fights, f)
+    end
+    return list
+end
+
+-- Pulls of the chosen night and boss. The first entry stands for all of them.
+local function Pulls()
+    local n, b, list = Nights()[state.night], Bosses()[state.boss], { "all" }
+    for _, f in ipairs(b and b.fights or n and n.fights or {}) do list[#list + 1] = f end
     return list
 end
 local function Result(f)
@@ -161,7 +190,12 @@ local function NightWrong(Line, fights)
     local addFirst, first = Counter()
     local addBad, bad = Counter()
     local addTeam, team = Counter()
+    local names, per = {}, {}
     for _, f in ipairs(fights) do
+        local name = BossName(f)
+        local x = per[name]
+        if not x then x = { n = 0, best = 100 }; per[name] = x; names[#names + 1] = name end
+        x.n, x.kill, x.best = x.n + 1, x.kill or f.kill, math.min(x.best, f.pct)
         if f.kill then kills = kills + 1 else
             wipes = wipes + 1
             if not best or f.pct < best.pct then best = f end
@@ -185,7 +219,13 @@ local function NightWrong(Line, fights)
     local function Pair(key) local a, b = key:match("^(.-)\n(.*)$"); return b, a end
     local function Raid(key) local a, b = key:match("^(.-)\n(.*)$"); return a .. C(GREY, "  " .. b) end
     Line(LIST, Plural(#fights, "pull") .. ", " .. Plural(kills, "kill") .. ", " .. Plural(wipes, "wipe")
-        .. (best and string.format(". Best wipe: %.0f%% on pull %d", best.pct, best.no) or ""))
+        .. (#names == 1 and best and string.format(". Best wipe: %.0f%% on pull %d%s", best.pct, best.no, state.night == 1 and ", " .. Night(best.night) or "") or ""))
+    if #names > 1 then
+        for _, name in ipairs(names) do
+            local x = per[name]
+            Line(LIST, x.n .. "x", name .. "  " .. (x.kill and C(GREEN, "killed") or C(RED, string.format("best %.0f%%", x.best))))
+        end
+    end
     Line(LIST)
     if wipes > 0 then
         Section("What starts the wipes (first 3 deaths of each)", killers(), 5, Same)
@@ -257,9 +297,15 @@ local function MistakesPage(Line, fights, single)
             if #t > 0 then Line(LIST, "", "", table.concat(t, C(GREY, ", ")) .. (#names > 5 and C(GREY, " and " .. #names - 5 .. " more") or "")) end
         end
     end
+    local id = single and fights[1].id or Bosses()[state.boss].id
+    if not id then
+        Line(LIST)
+        Line(LIST, C(GREY, "Choose one boss to see which mechanics it checks there."))
+        return
+    end
     -- Says openly what is judged and what never showed up in the logs.
     local on, off = {}, {}
-    for _, m in ipairs(WipeAnalyserData.seen[Bosses()[state.boss].id] or {}) do
+    for _, m in ipairs(WipeAnalyserData.seen[id] or {}) do
         local t = m[3] and on or off
         t[#t + 1] = m[1]
     end
@@ -301,11 +347,17 @@ end
 
 local function PullsPage(Line, pulls)
     Line(TABLE, C(YELLOW, "Pull"), C(YELLOW, "Result"), C(YELLOW, "Length"), C(YELLOW, "Mistakes"), C(YELLOW, "First death"))
+    local last
     for i = 2, #pulls do
         local f, n = pulls[i], 0
         for _, m in ipairs(Mistakes(f)) do if m.v ~= "maybe" then n = n + 1 end end
         local d = f.deaths[1]
-        Line(TABLE, string.format("%d  %s", f.no, C(GREY, f.night .. " " .. f.at)), Result(f), Time(f.dur), tostring(n),
+        if state.boss == 1 or state.night == 1 then
+            local title = (state.night == 1 and Night(f.night) or "") .. (state.boss == 1 and (state.night == 1 and ", " or "") .. BossName(f) or "")
+            if title ~= last then Line(TABLE, C(YELLOW, title)) end
+            last = title
+        end
+        Line(TABLE, string.format("%d  %s", f.no, C(GREY, f.at)), Result(f), Time(f.dur), tostring(n),
             d and Who(f, d.p) .. " " .. Time(d.t) or C(GREY, "none")).click = function() state.pull = i; state.tab = "wrong"; Refresh() end
     end
 end
@@ -386,7 +438,7 @@ function Refresh()
     local f = state.pull > 1 and Pulls()[state.pull]
     local t = ""
     if f then
-        t = string.format("%s %s, pull %d: %s after %s%s", DIFF[f.diff] or "", f.name, f.no, Result(f), Time(f.dur), f.phase and " in " .. f.phase or "")
+        t = string.format("%s, pull %d on %s: %s after %s%s", BossName(f), f.no, Night(f.night), Result(f), Time(f.dur), f.phase and " in " .. f.phase or "")
     elseif WipeAnalyserData then
         t = "Choose one pull at the top right to see what happened in it."
     end
@@ -483,8 +535,13 @@ local function BuildUpdatePanel()
     return p
 end
 
--- Opens on the newest night of a boss.
-local function NewestNight() state.night = #Nights() > 1 and 2 or 1; state.pull = 1 end
+-- A new night keeps the chosen boss, if it was pulled that night.
+local function PickNight()
+    local boss
+    for i, b in ipairs(Bosses()) do if b.name == state.bossName then boss = i end end
+    state.boss, state.pull = boss or 1, 1
+end
+local function PickBoss() state.bossName = Bosses()[state.boss].name; state.pull = 1 end
 
 local function Build()
     frame = CreateFrame("Frame", "WipeAnalyserFrame", UIParent, "BasicFrameTemplateWithInset")
@@ -509,11 +566,11 @@ local function Build()
     bg:SetColorTexture(0.07, 0.05, 0.05, 0.97)
 
     frame.menus = {}
-    Dropdown("Boss", 16, 260, "boss", Bosses, function(b) return b.name .. " (" .. (DIFF[b.diff] or "?") .. ")" end, NewestNight)
-    Dropdown("Night", 284, 150, "night", Nights, function(n) return n end, function() state.pull = 1 end)
-    Dropdown("Pull", 442, 300, "pull", Pulls, function(f)
+    Dropdown("Raid night", 16, 160, "night", Nights, function(n) return n.label or Night(n.night) end, PickNight)
+    Dropdown("Boss", 184, 260, "boss", Bosses, function(b) return b.name end, PickBoss)
+    Dropdown("Pull", 452, 290, "pull", Pulls, function(f)
         if f == "all" then return "All pulls" end
-        return string.format("%d  %s  %s", f.no, Result(f), Time(f.dur)) .. (state.night == 1 and "  " .. f.night or "")
+        return string.format("%d  %s  %s", f.no, Result(f), Time(f.dur)) .. (state.boss == 1 and "  " .. f.name or "") .. (state.night == 1 and "  " .. f.night:sub(6) or "")
     end)
 
     frame.summary = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
@@ -544,7 +601,7 @@ local function Build()
 end
 
 function WipeAnalyser_Toggle()
-    if not frame then Build(); NewestNight() end
+    if not frame then Build(); state.night = #Nights() > 1 and 2 or 1 end -- opens on the newest night
     if frame:IsShown() then frame:Hide() else frame:Show(); Refresh() end
 end
 
