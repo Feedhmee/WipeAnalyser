@@ -144,7 +144,7 @@ function Get-Meta($Report) {
     $p = Join-Path $CacheDir "$($Report.code).json"
     if (Test-Path $p) {
         $m = Read-Json $p
-        if ([double]$m.reportEnd -ge [double]$Report.endTime) { return $m }
+        if ([double]$m.reportEnd -ge [double]$Report.endTime -and $m.spells) { return $m }
     }
     $r = (Invoke-Wcl "reportData { report(code: `"$($Report.code)`") { startTime endTime phases { encounterID phases { id name isIntermission } } fights(killType: Encounters) { id encounterID name kill difficulty startTime endTime inProgress fightPercentage bossPercentage lastPhase friendlyPlayers } masterData { abilities { gameID name } actors(type: `"Player`") { id name subType } } } }").reportData.report
     if (-not $r) { throw 'this log is private or was deleted' }
@@ -161,6 +161,12 @@ function Get-Meta($Report) {
     foreach ($b in $script:Mech.Values) { foreach ($x in $b.Keys) { $wanted[$x] = 1 } }
     $ids = @{}
     foreach ($a in @($r.masterData.abilities)) { if ($a -and $a.name -and $wanted[$a.name]) { $ids["$([long]$a.gameID)"] = $a.name } }
+    # Every spell number by name, newest first, for the tooltips in the game.
+    $spells = @{}
+    foreach ($a in @($r.masterData.abilities | Where-Object { $_ -and $_.name -and [long]$_.gameID -gt 100 } | Sort-Object { -[long]$_.gameID })) {
+        if (-not $spells.ContainsKey($a.name)) { $spells[$a.name] = @() }
+        $spells[$a.name] += [long]$a.gameID
+    }
     $phases = @{}
     foreach ($e in @($r.phases)) { if ($e) { foreach ($x in @($e.phases)) { if ($x) { $phases["$($e.encounterID)_$($x.id)"] = $x.name } } } }
     $tanks = @()
@@ -171,7 +177,7 @@ function Get-Meta($Report) {
         if ($d.playerDetails) { $d = $d.playerDetails }
         $tanks = @(@($d.tanks) | Where-Object { $_ } | ForEach-Object { [int]$_.id })
     }
-    $m = @{ code = $Report.code; reportStart = $r.startTime; reportEnd = $r.endTime; fights = $fights; players = $players; ids = $ids; phases = $phases; tanks = $tanks }
+    $m = @{ code = $Report.code; reportStart = $r.startTime; reportEnd = $r.endTime; fights = $fights; players = $players; ids = $ids; phases = $phases; spells = $spells; tanks = $tanks }
     [IO.File]::WriteAllText($p, (ConvertTo-Json $m -Depth 8 -Compress), $Utf8)
     return $m
 }
@@ -266,20 +272,22 @@ function Get-FightLua($Meta, $f) {
     foreach ($d in @($s.deaths)) {
         if (-not $d -or -not $idx["$($d.p)"]) { continue }
         $o += "{t=$(Num $d.t),p=$($idx["$($d.p)"]),by=$(Str $d.by),w=$(Num $d.w),d=$(Num $d.dmg),h=$(Num $d.heal),x={"
-        foreach ($x in @($d.parts)) { if ($x) { $o += "{$(Str $x.n),$(Num ([Math]::Round([double]$x.a)))}," } }
+        $script:NamesUsed[$d.by] = 1
+        foreach ($x in @($d.parts)) { if ($x) { $script:NamesUsed[$x.n] = 1; $o += "{$(Str $x.n),$(Num ([Math]::Round([double]$x.a)))}," } }
         $o += '}},'
     }
     $o += '},bad={'
     foreach ($x in @($s.bad)) {
         if (-not $x) { continue }
         $p = if ($x.p) { $idx["$($x.p)"] } else { 0 }
-        if ($null -ne $p) { $o += "{t=$(Num $x.t),p=$p,n=$(Str $x.n),a=$(Num ([Math]::Round([double]$x.a))),k=$($x.k),v=$(Str $x.kind)}," }
+        if ($null -ne $p) { $script:NamesUsed[$x.n] = 1; $o += "{t=$(Num $x.t),p=$p,n=$(Str $x.n),a=$(Num ([Math]::Round([double]$x.a))),k=$($x.k),v=$(Str $x.kind)}," }
     }
     return $o + '}}'
 }
 
 function Save-Data($Fights) {
     if (-not $Fights.Count) { return }
+    $spells = @{}
     [void][IO.Directory]::CreateDirectory($DataDir)
     $toc = [IO.File]::ReadAllLines((Join-Path (Split-Path $PSScriptRoot -Parent) 'WipeAnalyser.toc'))[0]
     [IO.File]::WriteAllText((Join-Path $DataDir 'WipeAnalyser_Data.toc'), "$toc`n## Title: Wipe Analyser (log data)`n## Notes: Written by the Wipe Analyser updater.`n`nData.lua`n", $Utf8)
@@ -298,9 +306,21 @@ function Save-Data($Fights) {
     [void]$t.Append("},fights={}}`nlocal L=WipeAnalyserData.fights`nlocal function F(f) L[#L+1]=f end`n")
     # Each pull is its own function, because Lua limits how much one function can hold.
     foreach ($x in $Fights) { 
-        if (-not $x.lua) { $x.lua = Get-FightLua $x.meta $x.fight }
+        if (-not $x.lua) {
+            $script:NamesUsed = @{}
+            $x.lua = Get-FightLua $x.meta $x.fight
+            $x.used = @($script:NamesUsed.Keys)
+        }
+        foreach ($n in $x.used + @($x.meta.ids.Values)) {
+            if (-not $n -or -not $x.meta.spells[$n]) { continue }
+            if (-not $spells.ContainsKey($n)) { $spells[$n] = @{} }
+            foreach ($id in @($x.meta.spells[$n])) { $spells[$n]["$id"] = 1 }
+        }
         [void]$t.Append("(function() $($x.lua) end)();`n")
     }
+    [void]$t.Append("WipeAnalyserData.spells={`n")
+    foreach ($n in ($spells.Keys | Sort-Object)) { [void]$t.Append("[$(Str $n)]={$(@($spells[$n].Keys | Sort-Object { -[long]$_ }) -join ',')},`n") }
+    [void]$t.Append("}`n")
     [IO.File]::WriteAllText((Join-Path $DataDir 'Data.lua'), $t.ToString(), $Utf8)
 }
 

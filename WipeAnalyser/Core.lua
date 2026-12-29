@@ -6,6 +6,7 @@ local ROW, WIDTH = 20, 700
 local RED, YELLOW, GREEN, GREY = "ff5050", "ffd100", "40ff40", "9d9d9d"
 local LIST = { 0, 52, 190 }              -- time, player, text
 local TABLE = { 0, 190, 290, 390, 500 }  -- name and four numbers
+local PLAYERS = { 0, 180, 270, 400, 500, 600 }
 local state = { night = 1, boss = 1, pull = 1, tab = "wrong" }
 local frame, rows, Refresh = nil, {}, nil
 local nights
@@ -17,6 +18,11 @@ local function Short(n)
 end
 local function Time(s) return string.format("%d:%02d", math.floor(s / 60), math.floor(s % 60)) end
 local function C(color, text) return "|cff" .. color .. text .. "|r" end
+-- A mechanic's name as a link, so the game's tooltip shows when the mouse is over it.
+local function M(name)
+    local ids = WipeAnalyserData.spells and WipeAnalyserData.spells[name]
+    return ids and "|Haddon:WipeAnalyser:" .. name .. "|h" .. name .. "|h" or name
+end
 local function Plural(n, word) return n .. " " .. word .. (n == 1 and "" or "s") end
 
 local function Who(f, i)
@@ -113,17 +119,41 @@ local function Mistakes(f)
 end
 local function IsOwn(m) return m.v == "avoid" and m.p > 0 end
 
+-- A death was avoidable if an avoidable mechanic gave the last hit or at least a quarter of the damage.
+-- Returns "own" for the player's mistake, "raid" when the raid failed, or nil.
+local function Avoidable(f, d)
+    local share, kind, name = 0, nil, nil
+    for _, x in ipairs(d.x) do
+        for _, m in ipairs(f.bad) do
+            if m.n == x[1] and m.v ~= "maybe" and (m.p == d.p or m.p == 0) and m.t <= d.t + 0.5 and m.t >= d.t - d.w - 2 then
+                share = share + (x[1] == d.by and d.d or x[2])
+                name = name or m.n -- the biggest one, as the list is sorted by damage
+                if m.p > 0 then kind = "own" else kind = kind or "raid" end
+                break
+            end
+        end
+    end
+    if share >= d.d * 0.25 then return kind, name end
+end
+-- Says what was avoidable, if that isn't the last hit itself.
+local function Tag(f, d)
+    local kind, name = Avoidable(f, d)
+    if not kind then return "" end
+    return C(GREY, "  avoidable" .. (kind == "raid" and " by the raid" or "") .. (name ~= d.by and ": " .. M(name) or ""))
+end
+local OTHER = "not on the avoidable list"
+
 local function HowDied(d)
     local by = d.by ~= "" and d.by or "unknown, maybe a fall"
     local top = d.x[1]
-    if d.w <= 2 then return by, string.format("%s damage within %.1f s, almost no time to react", Short(d.d), d.w) end
+    if d.w <= 2 then return M(by), string.format("%s damage within %.1f s, almost no time to react", Short(d.d), d.w) end
     local s = string.format("%s damage in %.0f s, healed for %s", Short(d.d), d.w, Short(d.h))
-    if top and top[1] ~= d.by then s = "Mostly " .. top[1] .. ". " .. s end
-    return by, s
+    if top and top[1] ~= d.by then s = "Mostly " .. M(top[1]) .. ". " .. s end
+    return M(by), s
 end
 local function Parts(d)
     local t = {}
-    for _, x in ipairs(d.x) do t[#t + 1] = x[1] .. " " .. Short(x[2]) end
+    for _, x in ipairs(d.x) do t[#t + 1] = M(x[1]) .. " " .. Short(x[2]) end
     return table.concat(t, ", ")
 end
 
@@ -144,13 +174,25 @@ local MISS = { team = "the raid failed this", kick = "cast went off, nobody inte
 
 local function PullWrong(Line, f)
     local stop = EndOfTry(f)
-    Line(LIST, C(YELLOW, "First deaths"))
-    if #f.deaths == 0 then Line(LIST, "", "", C(GREEN, "Nobody died")) end
-    for i = 1, math.min(3, #f.deaths) do
-        local d = f.deaths[i]
-        local by, how = HowDied(d)
-        Line(LIST, Time(d.t), Who(f, d.p), C(RED, by))
-        Line(LIST, "", "", C(GREY, how))
+    -- Avoidable things come first; damage nobody can avoid is less important.
+    local first, rest = {}, {}
+    for _, d in ipairs(f.deaths) do
+        if d.t <= stop then local t = Avoidable(f, d) and first or rest; t[#t + 1] = d end
+    end
+    local function Deaths(list, max)
+        for i = 1, math.min(max, #list) do
+            local d = list[i]
+            local by, how = HowDied(d)
+            Line(LIST, Time(d.t), Who(f, d.p), C(list == first and RED or GREY, by) .. Tag(f, d))
+            Line(LIST, "", "", C(GREY, how))
+        end
+        if #list > max then Line(LIST, "", "", C(GREY, "and " .. #list - max .. " more on the Deaths page")) end
+    end
+    if #f.deaths == 0 then Line(LIST, C(GREEN, "Nobody died")) end
+    if #first > 0 then
+        Line(LIST, C(YELLOW, "Avoidable deaths"))
+        Deaths(first, 5)
+        Line(LIST)
     end
     -- Deadly mistakes first, then those a player repeated most.
     local list, byKey = {}, {}
@@ -170,13 +212,17 @@ local function PullWrong(Line, f)
         if a.n ~= b.n then return a.n > b.n end
         return a.m.t < b.m.t
     end)
-    Line(LIST)
     Line(LIST, C(YELLOW, "Mechanics done wrong"))
     if #list == 0 then Line(LIST, "", "", C(GREY, "None of the tracked mechanics")) end
     for _, g in ipairs(list) do
         local note = MISS[g.m.v] or (g.dead and C(RED, "part of their death")) or "survived"
-        Line(LIST, g.n > 1 and g.n .. "x" or g.times[1], Who(f, g.m.p), g.m.n .. ", " .. note
+        Line(LIST, g.n > 1 and g.n .. "x" or g.times[1], Who(f, g.m.p), M(g.m.n) .. ", " .. note
             .. (g.n > 1 and C(GREY, "  at " .. table.concat(g.times, ", ")) or ""))
+    end
+    if #rest > 0 then
+        Line(LIST)
+        Line(LIST, C(GREY, "Less important: deaths to damage that is " .. OTHER))
+        Deaths(rest, 3)
     end
     if stop < math.huge then
         Line(LIST)
@@ -187,6 +233,7 @@ end
 local function NightWrong(Line, fights)
     local kills, wipes, best = 0, 0, nil
     local addKill, killers = Counter()
+    local addOther, others = Counter()
     local addFirst, first = Counter()
     local addBad, bad = Counter()
     local addTeam, team = Counter()
@@ -201,7 +248,8 @@ local function NightWrong(Line, fights)
             if not best or f.pct < best.pct then best = f end
             for i = 1, math.min(3, #f.deaths) do
                 local d = f.deaths[i]
-                addKill(d.by ~= "" and d.by or "Unknown, maybe a fall")
+                local by = d.by ~= "" and d.by or "Unknown, maybe a fall"
+                if Avoidable(f, d) then addKill(by) else addOther(by) end
                 if i == 1 then addFirst(Who(f, d.p)) end
             end
         end
@@ -216,8 +264,8 @@ local function NightWrong(Line, fights)
         Line(LIST)
     end
     local function Same(key) return key end
-    local function Pair(key) local a, b = key:match("^(.-)\n(.*)$"); return b, a end
-    local function Raid(key) local a, b = key:match("^(.-)\n(.*)$"); return a .. C(GREY, "  " .. b) end
+    local function Pair(key) local a, b = key:match("^(.-)\n(.*)$"); return b, M(a) end
+    local function Raid(key) local a, b = key:match("^(.-)\n(.*)$"); return M(a) .. C(GREY, "  " .. b) end
     Line(LIST, Plural(#fights, "pull") .. ", " .. Plural(kills, "kill") .. ", " .. Plural(wipes, "wipe")
         .. (#names == 1 and best and string.format(". Best wipe: %.0f%% on pull %d%s", best.pct, best.no, state.night == 1 and ", " .. Night(best.night) or "") or ""))
     if #names > 1 then
@@ -227,12 +275,13 @@ local function NightWrong(Line, fights)
         end
     end
     Line(LIST)
-    if wipes > 0 then
-        Section("What starts the wipes (first 3 deaths of each)", killers(), 5, Same)
-        Section("Who dies first", first(), 5, Same)
-    end
+    if wipes > 0 then Section("Avoidable deaths that start the wipes (from the first 3 of each)", killers(), 5, M) end
     Section("Most repeated mistakes", bad(), 8, Pair)
     if #team() > 0 then Section("Failed as a raid", team(), 5, Raid) end
+    if wipes > 0 then
+        Section("Who dies first", first(), 5, Same)
+        Section("Less important: early deaths to damage that is " .. OTHER, others(), 5, M)
+    end
 end
 
 local function DeathsPage(Line, fights, single)
@@ -243,32 +292,38 @@ local function DeathsPage(Line, fights, single)
         for i, d in ipairs(f.deaths) do
             if d.t > stop and f.deaths[i - 1].t <= stop then Line(LIST, C(GREY, "The pull was already lost here")) end
             local by, how = HowDied(d)
-            Line(LIST, Time(d.t), Who(f, d.p), C(d.t <= stop and RED or GREY, by))
+            Line(LIST, Time(d.t), Who(f, d.p), (d.t > stop and C(GREY, by)) or (Avoidable(f, d) and C(RED, by) .. Tag(f, d)) or by .. C(GREY, "  " .. OTHER))
             Line(LIST, "", "", C(GREY, how))
             if #d.x > 1 then Line(LIST, "", "", C(GREY, Parts(d))) end
         end
         return
     end
-    local add, list = Counter()
-    local who = {}
-    for _, f in ipairs(fights) do
-        local stop = EndOfTry(f)
-        for _, d in ipairs(f.deaths) do
-            if d.t <= stop then
-                local by = d.by ~= "" and d.by or "Unknown, maybe a fall"
-                add(by)
-                who[by] = who[by] or { Counter() }
-                who[by][1](Who(f, d.p))
+    local function Group(title, avoidable)
+        local add, list = Counter()
+        local who = {}
+        for _, f in ipairs(fights) do
+            local stop = EndOfTry(f)
+            for _, d in ipairs(f.deaths) do
+                if d.t <= stop and (Avoidable(f, d) ~= nil) == avoidable then
+                    local by = d.by ~= "" and d.by or "Unknown, maybe a fall"
+                    add(by)
+                    who[by] = who[by] or { Counter() }
+                    who[by][1](Who(f, d.p))
+                end
             end
         end
+        Line(LIST, title)
+        if #list() == 0 then Line(LIST, "None") end
+        for _, k in ipairs(list()) do
+            Line(LIST, k.n .. "x", "", M(k.key))
+            local t, names = {}, who[k.key][2]()
+            for i = 1, math.min(5, #names) do t[i] = names[i].key .. " " .. names[i].n end
+            Line(LIST, "", "", table.concat(t, C(GREY, ", ")) .. (#names > 5 and C(GREY, " and " .. #names - 5 .. " more") or ""))
+        end
     end
-    Line(LIST, C(YELLOW, "Deaths"), "", C(YELLOW, "Killed by, and who died to it most"))
-    for _, k in ipairs(list()) do
-        Line(LIST, k.n .. "x", "", k.key)
-        local t, names = {}, who[k.key][2]()
-        for i = 1, math.min(5, #names) do t[i] = names[i].key .. " " .. names[i].n end
-        Line(LIST, "", "", table.concat(t, C(GREY, ", ")) .. (#names > 5 and C(GREY, " and " .. #names - 5 .. " more") or ""))
-    end
+    Group(C(YELLOW, "Avoidable deaths, by what gave the last hit"), true)
+    Line(LIST)
+    Group(C(GREY, "Less important: deaths to damage that is " .. OTHER), false)
 end
 
 local function MistakesPage(Line, fights, single)
@@ -276,7 +331,7 @@ local function MistakesPage(Line, fights, single)
         local f = fights[1]
         for _, m in ipairs(Mistakes(f)) do
             local note = MISS[m.v] or (m.v == "maybe" and C(YELLOW, "maybe a mistake")) or (DidKill(f, m) and C(RED, "part of their death")) or "survived"
-            Line(LIST, Time(m.t), Who(f, m.p), m.n .. ", " .. note .. (m.a > 0 and m.p > 0 and C(GREY, "  " .. Short(m.a) .. " damage" .. (m.k > 1 and " in " .. m.k .. " hits" or "")) or ""))
+            Line(LIST, Time(m.t), Who(f, m.p), M(m.n) .. ", " .. note .. (m.a > 0 and m.p > 0 and C(GREY, "  " .. Short(m.a) .. " damage" .. (m.k > 1 and " in " .. m.k .. " hits" or "")) or ""))
         end
     else
         local add, list = Counter()
@@ -289,9 +344,17 @@ local function MistakesPage(Line, fights, single)
                 if m.p > 0 then who[m.n][1](Who(f, m.p)) end
             end
         end
-        for _, k in ipairs(list()) do
+        local order = list()
+        local rank = { avoid = 1, team = 2, kick = 2, maybe = 3 }
+        table.sort(order, function(a, b)
+            local x, y = rank[kind[a.key]], rank[kind[b.key]]
+            if x ~= y then return x < y end
+            if a.n ~= b.n then return a.n > b.n end
+            return a.key < b.key
+        end)
+        for _, k in ipairs(order) do
             local v = kind[k.key]
-            Line(LIST, k.n .. "x", "", k.key .. (MISS[v] and C(GREY, "  " .. MISS[v]) or v == "maybe" and C(YELLOW, "  maybe a mistake") or ""))
+            Line(LIST, k.n .. "x", "", M(k.key) .. (MISS[v] and C(GREY, "  " .. MISS[v]) or v == "maybe" and C(YELLOW, "  maybe a mistake") or ""))
             local t, names = {}, who[k.key][2]()
             for i = 1, math.min(5, #names) do t[i] = names[i].key .. " " .. names[i].n end
             if #t > 0 then Line(LIST, "", "", table.concat(t, C(GREY, ", ")) .. (#names > 5 and C(GREY, " and " .. #names - 5 .. " more") or "")) end
@@ -312,7 +375,7 @@ local function MistakesPage(Line, fights, single)
     Line(LIST)
     Line(LIST, C(YELLOW, "Mechanics it checks on this boss"))
     if #on + #off == 0 then Line(LIST, C(GREY, "None yet, so only deaths are shown")) end
-    for _, n in ipairs(on) do Line(LIST, n) end
+    for _, n in ipairs(on) do Line(LIST, M(n)) end
     for _, n in ipairs(off) do Line(LIST, C(GREY, n .. " (not in these logs)")) end
 end
 
@@ -321,27 +384,32 @@ local function PlayersPage(Line, fights)
     for _, f in ipairs(fights) do
         for i, p in ipairs(f.who) do
             local x = all[p[1]]
-            if not x then x = { name = Who(f, i), sort = p[1], pulls = 0, deaths = 0, first = 0, bad = 0 }; all[p[1]] = x; list[#list + 1] = x end
+            if not x then x = { name = Who(f, i), sort = p[1], pulls = 0, deaths = 0, own = 0, first = 0, bad = 0 }; all[p[1]] = x; list[#list + 1] = x end
             x.pulls = x.pulls + 1
         end
         local stop = EndOfTry(f)
         for i, d in ipairs(f.deaths) do
             local x = all[f.who[d.p][1]]
-            if d.t <= stop then x.deaths = x.deaths + 1 end
+            if d.t <= stop then
+                x.deaths = x.deaths + 1
+                if Avoidable(f, d) == "own" then x.own = x.own + 1 end
+            end
             if i == 1 then x.first = x.first + 1 end
         end
         for _, m in ipairs(Mistakes(f)) do if IsOwn(m) then local x = all[f.who[m.p][1]]; x.bad = x.bad + 1 end end
     end
     -- Per pull, so nobody looks worse just for being there every night.
     table.sort(list, function(a, b)
-        local x, y = (a.bad + a.deaths) / a.pulls, (b.bad + b.deaths) / b.pulls
+        local x, y = (a.bad + a.own) / a.pulls, (b.bad + b.own) / b.pulls
+        if x ~= y then return x > y end
+        x, y = a.deaths / a.pulls, b.deaths / b.pulls
         if x ~= y then return x > y end
         return a.sort < b.sort
     end)
-    Line(TABLE, C(YELLOW, "Player"), C(YELLOW, "Mistakes"), C(YELLOW, "Deaths"), C(YELLOW, "Died first"), C(YELLOW, "Pulls"))
+    Line(PLAYERS, C(YELLOW, "Player"), C(YELLOW, "Mistakes"), C(YELLOW, "Avoidable deaths"), C(YELLOW, "All deaths"), C(YELLOW, "Died first"), C(YELLOW, "Pulls"))
     for _, x in ipairs(list) do
         local function N(n) return n == 0 and C(GREY, "0") or tostring(n) end
-        Line(TABLE, x.name, N(x.bad), N(x.deaths), N(x.first), tostring(x.pulls))
+        Line(PLAYERS, x.name, N(x.bad), N(x.own), N(x.deaths), N(x.first), tostring(x.pulls))
     end
 end
 
@@ -385,6 +453,27 @@ local function BuildLines()
     return lines
 end
 
+-- Several spells can share a name. The first one that the game describes is shown.
+local function SpellOf(name)
+    local ids = WipeAnalyserData.spells[name]
+    for _, id in ipairs(ids) do
+        local text = C_Spell.GetSpellDescription(id)
+        if text and text ~= "" then return id, true end
+    end
+    return ids[1]
+end
+local tipName
+local function ShowTip(row, link)
+    tipName = link:match("^addon:WipeAnalyser:(.+)$")
+    if not tipName then return end
+    local id, described = SpellOf(tipName)
+    GameTooltip:SetOwner(row, "ANCHOR_CURSOR")
+    GameTooltip:SetSpellByID(id)
+    if not described then GameTooltip:AddLine("The game has no description for this one.", 0.6, 0.6, 0.6, true) end
+    GameTooltip:Show()
+end
+local function HideTip() tipName = nil; GameTooltip:Hide() end
+
 local function GetRow(i)
     if rows[i] then return rows[i] end
     local r = CreateFrame("Button", nil, frame.content)
@@ -397,17 +486,21 @@ local function GetRow(i)
     r.hover:SetAllPoints()
     r.hover:SetColorTexture(1, 1, 1, 0.12)
     r.cells = {}
-    for c = 1, 5 do
+    for c = 1, 6 do
         local t = r:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
         t:SetJustifyH("LEFT")
         t:SetWordWrap(false)
         r.cells[c] = t
     end
+    r:SetHyperlinksEnabled(true)
+    r:SetScript("OnHyperlinkEnter", ShowTip)
+    r:SetScript("OnHyperlinkLeave", HideTip)
     rows[i] = r
     return r
 end
 
 function Refresh()
+    if tipName then HideTip() end
     local lines = BuildLines()
     for i, l in ipairs(lines) do
         local r = GetRow(i)
@@ -427,7 +520,10 @@ function Refresh()
             end
         end
         r:SetScript("OnClick", l.click)
-        r:EnableMouse(l.click and true or false)
+        local link = false
+        for c = 1, #l.cols do link = link or (l[c] or ""):find("|Haddon:", 1, true) ~= nil end
+        r:EnableMouse(l.click ~= nil or link)
+        r.hover:SetAlpha(l.click and 1 or 0)
         r:Show()
     end
     for i = #lines + 1, #rows do rows[i]:Hide() end
@@ -601,7 +697,14 @@ local function Build()
 end
 
 function WipeAnalyser_Toggle()
-    if not frame then Build(); state.night = #Nights() > 1 and 2 or 1 end -- opens on the newest night
+    if not frame then
+        -- Descriptions load in the background, so they are ready when the mouse gets there.
+        for _, ids in pairs(WipeAnalyserData and WipeAnalyserData.spells or {}) do
+            for _, id in ipairs(ids) do C_Spell.RequestLoadSpellData(id) end
+        end
+        Build()
+        state.night = #Nights() > 1 and 2 or 1 -- opens on the newest night
+    end
     if frame:IsShown() then frame:Hide() else frame:Show(); Refresh() end
 end
 
